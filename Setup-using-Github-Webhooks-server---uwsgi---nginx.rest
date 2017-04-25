@@ -1,0 +1,232 @@
+Overview
+~~~~~~~~
+
+This solution involves:
+
+* An nginx server proxying all requests and serving the hash files
+* `The Python Github Hooks server <https://github.com/carlos-jenkins/python-github-hooks>`_
+* uwsgi to control the Github Hooks server
+
+This is a very generic solution, allowing you to run any executable you desire as a reaction to a github event.
+
+We assume you will put all the custom data into the folder ``/srv/github-webhooks/``. 
+
+We will create the following structure in this folder. Note that this is just an
+overview and the exact instructions follow:
+
+``scripts``
+  This directory holds all the scripts that will be run for various github
+  events.
+
+  We will just run one script that will record & store the SHAs from new pull
+  requests or changes to existing pull requests.
+  Read on if you want to add your own scripts, else you can ignore the rest of
+  the ``scripts`` block.
+
+  To have additional scripts for specific events, place them in the folder
+  ``<event name>.d/``. Use the special event ``all`` if you want to run a script
+  for all events.
+
+  If the folder doesn't exist yet, you have to create it. You will also
+  need to create the script that will run the files in it. It should be named
+  ``<event-name>`` and will be called every time the corresponding event
+  happened. You can use this simple call to run-parts to run all files in the
+  corresponding .d folder:
+
+  .. code:: sh
+
+    #!/bin/sh
+    exec run-parts --arg="${1}" "${0}.d"
+
+  If you require repository- or branch-specific hooks, checkout
+  https://github.com/carlos-jenkins/python-github-hooks#adding-hooks for
+  additonal naming patterns available.
+
+``http``
+  This is a public HTTP accessible folder. Scripts that want to provide public
+  files can store them at this location. They are expected to adhere to the
+  path structure ``http/<hook name>/``
+
+``server``
+  This directory contains a clone of the python webhook server found at https://github.com/carlos-jenkins/python-github-hooks
+
+
+Webhooks Server
+~~~~~~~~~~~~~~~
+
+This is the server that will listen for github events and run scripts based on
+those events.
+For setup, proceed as follows:
+
+.. code:: sh
+
+  # Directory to install at
+  export INSTALLDIR=/srv/github-webhooks
+
+  # Secret to use for github webhooks
+  export SECRET="my-super-secret-secret"
+
+  mkdir -p $INSTALLDIR/http
+  git clone git@github.com:carlos-jenkins/python-github-hooks.git $INSTALLDIR/server
+
+  # Install the server dependencies (found in requirements.txt)
+  sudo apt-get install python-flask python-ipaddress python-requests
+
+  # Modify config.json so that enforce_secret is set to your secret
+  sed "/enforce_secret/ s/\"\"/\"${SECRET}\"/" -i $INSTALLDIR/config.json
+
+  # Add the script path configuration
+  sed -i "2i\ \ \ \ \"hooks_path\": \"../scripts/\"," $INSTALLDIR/config.json
+
+  # Create the folder holding the scripts to be run on github events
+  mkdir $INSTALLDIR/scripts
+
+  # Make sure the http user can read/write our http dir
+  chown www-data:www-data $INSTALLDIR/http
+
+Now that we setup the structure, we just need to add the incremental-diff script
+that will record & store the received SHAs from pull requests:
+
+.. code:: sh
+
+  # Create the folder for scripts to be run on pull_request events
+  mkdir $INSTALLDIR/scripts/pull_request.d
+
+  # Create the script that will run all scripts in pull_request.d
+  cat << SCRIPT | sudo tee $INSTALLDIR/scripts/pull_request
+  #!/bin/sh
+  exec run-parts --arg="${1}" "${0}.d"
+  SCRIPT
+
+  # Create the script that will record & store hashes from pull request events
+  cat << SCRIPT | sudo tee $INSTALLDIR/scripts/pull_request.d/incremental-diff
+  #!/usr/bin/env python3
+  #
+  # Incremental Diff Script
+  #
+  # Reads PullRequest event data from github and extracts the HEAD SHA from it.
+  # The SHA is then stored at the <basedir> location using the pattern
+  # <owner>/<repo>/<pr-number>
+  #
+  # Only runs for PullRequest actions "synchronize" (when someone pushed new
+  # commits) and "opened" (when a new PR has been opened)
+  #
+  
+  import os
+  import sys
+  import time
+  import json
+  
+  def die(status, fmt, *args, **kwargs):
+      sys.stderr.write(fmt.format(*args, **kwargs) + "\n")
+      sys.exit(status)
+  
+  # Base directory that will be used as root
+  basedir = "/srv/github-webhooks/http/incremental-diff/hashes/"
+  
+  if len(sys.argv) < 2:
+      die(2, "Error: Requires file path as commandline parameter")
+  
+  with open(sys.argv[1], 'r') as jsf:
+  	parsed = json.loads(jsf.read())
+  
+  if 'action' not in parsed:
+  	die(1, "No 'action' in payload, skipping...")
+  
+  if parsed["action"] not in ("synchronize", "opened"):
+      die(0, "Action not one of 'synchronize' or 'opened', skipping...")
+  
+  sha = parsed["pull_request"]["head"]["sha"]
+  prid = parsed["number"]
+  repo = parsed["pull_request"]["base"]["repo"]["full_name"]
+  
+  target_path = basedir + "/" + repo
+  
+  if os.path.isdir(target_path) == False:
+  	os.makedirs(target_path)
+  
+  fname = "{}/{}".format(target_path, prid)
+  data = "{};{}\n".format(sha, int(time.time()))
+  
+  print("Writing {!r} to {!r}...".format(data, fname))
+  
+  with open(fname, "a") as f:
+  	f.write(data)
+  SCRIPT
+
+Modify the variable ``basedir`` used in ``incremental-diff`` if you used another install location.
+
+Uwsgi Server
+~~~~~~~~~~~~
+
+The world will communicate with our hook server through nginx which in turn
+will use uwsgi:
+
+.. code:: sh
+
+  # install uswgi
+  sudo apt-get install uwsgi uwsgi-plugin-python uwsgi-plugin-router-access
+
+  # Configure our app for it
+  cat << CONF | sudo tee /etc/uwsgi/apps-available/github-webhooks.ini
+  [uwsgi]
+  # Plugin we need to set the route
+  plugins = router_rewrite
+  # rewrite route to "/" as the hookserver expects that
+  route-uri = .* rewrite:/
+  # folder where the hook server resides
+  chdir = /srv/github-webhooks/server/
+  # main module
+  module = webhooks
+
+  master = true
+  processes = 5
+  chmod-socket = 600
+
+  # Clean up the socket after app exit
+  vacuum = true
+
+  # Adjust behavior to work with upstart expectations
+  die-on-term = true
+  CONF
+
+  # Enable the just added config
+  cd /etc/uwsgi/apps-enabled;
+  sudo ln -s -r ../apps-available/github-webhooks.ini
+
+  # And restart the uwsgi service to make it aware of it
+  sudo service uwsgi restart
+
+You can see any log output from the webhook server in
+``/var/log/uwsgi/app/github-webhooks.log``
+
+Nginx Configuration
+~~~~~~~~~~~~~~~~~~~
+
+We assume you have an already working nginx configuration that we will extend as
+follows:
+
+In your nginx config file, usually located at ``/etc/nginx/sites-available/``,
+add the following blocks to handle incoming github webhook events as well as
+serving hook generated data:
+
+.. code:: nginx
+
+  location /github-webhooks {
+      include    uwsgi_params;
+      # This socket is automatically provided by debian/ubuntu uwsgi defaults
+      uwsgi_pass unix:/run/uwsgi/app/github-webhooks/socket;
+  }
+
+  location /github-webhooks-data {
+      alias /srv/github-webhooks/http/;
+  }
+
+After an nginx reload, requests to the path `github-webhooks` will be forwarded
+to the webhook server using uwsgi. So the full URL for hooks would now be
+`https://<your-url>/github-webhooks`. The data that hooks might create can
+be found at `https://<your-url>/github-webhooks-data`.
+
+To reload nginx. type::
+
+  sudo service nginx reload
