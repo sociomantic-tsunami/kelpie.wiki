@@ -1,3 +1,0 @@
-There are various configurations possible to setup the backend, we're offering a few here:
-
-to be done.
